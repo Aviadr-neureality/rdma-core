@@ -30,6 +30,10 @@
  * SOFTWARE.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <config.h>
 
 #include <stdlib.h>
@@ -37,12 +41,18 @@
 #include <string.h>
 #include <errno.h>
 #include <stdio.h>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/syscall.h>
 #include <util/mmio.h>
 #include <util/compiler.h>
 
 #include "mlx5.h"
 #include "mlx5_ifc.h"
 #include "mlx5_trace.h"
+#include "mlx5_wrtrace.h"
 #include "wqe.h"
 
 #define MLX5_ATOMIC_SIZE 8
@@ -826,6 +836,7 @@ static inline int _mlx5_post_send(struct ibv_qp *ibqp, struct ibv_send_wr *wr,
 	uint32_t max_tso = 0;
 	FILE *fp = to_mctx(ibqp->context)->dbg_fp; /* The compiler ignores in non-debug mode */
 
+	mlx5_wrtrace_ensure_init();
 	mlx5_spin_lock(&qp->sq.lock);
 
 	next_fence = qp->fm_cache;
@@ -1144,6 +1155,7 @@ static inline int _mlx5_post_send(struct ibv_qp *ibqp, struct ibv_send_wr *wr,
 				ibqp->qp_num,
 				(char *)ibv_wr_opcode_str(wr->opcode),
 				wr->num_sge);
+		mlx5_wrtrace_log_send_sges(ibqp, wr);
 	}
 
 out:
@@ -3834,6 +3846,7 @@ int mlx5_post_recv(struct ibv_qp *ibqp, struct ibv_recv_wr *wr,
 	int i, j;
 	struct mlx5_rwqe_sig *sig;
 
+	mlx5_wrtrace_ensure_init();
 	mlx5_spin_lock(&qp->rq.lock);
 
 	ind = qp->rq.head & (qp->rq.wqe_cnt - 1);
@@ -3876,6 +3889,7 @@ int mlx5_post_recv(struct ibv_qp *ibqp, struct ibv_recv_wr *wr,
 				    qp->rq.head & 0xffff);
 
 		qp->rq.wrid[ind] = wr->wr_id;
+		mlx5_wrtrace_log_recv_sges(ibqp, wr);
 
 		ind = (ind + 1) & (qp->rq.wqe_cnt - 1);
 	}

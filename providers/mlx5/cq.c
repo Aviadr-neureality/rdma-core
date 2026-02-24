@@ -37,7 +37,9 @@
 #include <pthread.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 
 #include <util/compiler.h>
 #include <util/mmio.h>
@@ -116,6 +118,101 @@ int mlx5_stall_cq_poll_min = 60;
 int mlx5_stall_cq_poll_max = 100000;
 int mlx5_stall_cq_inc_step = 100;
 int mlx5_stall_cq_dec_step = 10;
+
+static pthread_once_t mlx5_wc_trace_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t mlx5_wc_trace_lock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *mlx5_wc_trace_fp;
+static int mlx5_wc_trace_enabled;
+
+static inline long mlx5_wc_trace_gettid(void)
+{
+	return syscall(SYS_gettid);
+}
+
+static inline unsigned long long mlx5_wc_trace_ts_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ((unsigned long long)ts.tv_sec * 1000000000ull) +
+	       (unsigned long long)ts.tv_nsec;
+}
+
+static void mlx5_wc_trace_init(void)
+{
+	const char *enabled = getenv("MLX5_WRTRACE");
+	const char *path = getenv("MLX5_WRTRACE_OUT");
+	const char *pid_fmt;
+	char pid_path[512];
+
+	if (!enabled || enabled[0] != '1') {
+		mlx5_wc_trace_enabled = 0;
+		return;
+	}
+
+	mlx5_wc_trace_enabled = 1;
+	if (path && path[0]) {
+		pid_fmt = strstr(path, "%d");
+		if (pid_fmt) {
+			size_t prefix_len = pid_fmt - path;
+			int ret;
+
+			ret = snprintf(pid_path, sizeof(pid_path), "%.*s%d%s",
+				       (int)prefix_len, path, (int)getpid(),
+				       pid_fmt + 2);
+			if (ret > 0 && (size_t)ret < sizeof(pid_path))
+				mlx5_wc_trace_fp = fopen(pid_path, "a");
+		} else {
+			mlx5_wc_trace_fp = fopen(path, "a");
+		}
+	}
+
+	if (!mlx5_wc_trace_fp)
+		mlx5_wc_trace_fp = stderr;
+
+	setvbuf(mlx5_wc_trace_fp, NULL, _IOLBF, 0);
+}
+
+static inline void mlx5_wc_trace_ensure_init(void)
+{
+	pthread_once(&mlx5_wc_trace_once, mlx5_wc_trace_init);
+}
+
+static inline int mlx5_wc_trace_is_recv_cqe_opcode(uint8_t cqe_opcode)
+{
+	return cqe_opcode == MLX5_CQE_RESP_WR_IMM ||
+	       cqe_opcode == MLX5_CQE_RESP_SEND ||
+	       cqe_opcode == MLX5_CQE_RESP_SEND_IMM ||
+	       cqe_opcode == MLX5_CQE_RESP_SEND_INV ||
+	       cqe_opcode == MLX5_CQE_RESP_ERR;
+}
+
+static inline void mlx5_wc_trace_log_recv_cqe_fields(uint32_t qp_num,
+						      uint64_t wr_id,
+						      int cqe_opcode,
+						      int status,
+						      uint32_t byte_len,
+						      uint32_t wc_flags,
+						      uint32_t vendor_err)
+{
+	unsigned long long ts;
+	long tid;
+
+	if (!mlx5_wc_trace_enabled)
+		return;
+
+	ts = mlx5_wc_trace_ts_ns();
+	tid = mlx5_wc_trace_gettid();
+	pthread_mutex_lock(&mlx5_wc_trace_lock);
+	fprintf(mlx5_wc_trace_fp,
+		"{\"kind\":\"recv_cqe\",\"ts_ns\":%llu,\"pid\":%d,\"tid\":%ld,"
+		"\"qp_num\":%u,\"wr_id\":%llu,\"opcode\":%d,\"status\":%d,"
+		"\"byte_len\":%u,\"wc_flags\":%u,\"vendor_err\":%u}\n",
+		ts, getpid(), tid, qp_num,
+		(unsigned long long)wr_id, cqe_opcode,
+		status, byte_len, wc_flags, vendor_err);
+	pthread_mutex_unlock(&mlx5_wc_trace_lock);
+}
 
 enum {
 	MLX5_TM_MAX_SYNC_DIFF = 0x3fff
@@ -736,6 +833,7 @@ again:
 	err = 0;
 
 	mctx = to_mctx(cq->verbs_cq.cq.context);
+	mlx5_wc_trace_ensure_init();
 	qpn = be32toh(cqe64->sop_drop_qpn) & 0xffffff;
 	if (lazy) {
 		cq->cqe64 = cqe64;
@@ -877,8 +975,8 @@ again:
 
 	case MLX5_CQE_RESIZE_CQ:
 		break;
-	case MLX5_CQE_REQ_ERR:
-	case MLX5_CQE_RESP_ERR:
+		case MLX5_CQE_REQ_ERR:
+		case MLX5_CQE_RESP_ERR:
 		srqn_uidx = be32toh(cqe64->srqn_uidx) & 0xffffff;
 		ecqe = (struct mlx5_err_cqe *)cqe64;
 		{
@@ -956,10 +1054,31 @@ again:
 				++wq->tail;
 			}
 		}
-		break;
-	}
+			break;
+		}
 
-	return CQ_OK;
+		if (mlx5_wc_trace_is_recv_cqe_opcode(opcode)) {
+			uint64_t trace_wr_id;
+			int trace_status;
+			uint32_t trace_wc_flags = 0;
+			uint32_t trace_vendor_err = 0;
+
+			if (lazy) {
+				trace_wr_id = cq->verbs_cq.cq_ex.wr_id;
+				trace_status = cq->verbs_cq.cq_ex.status;
+			} else {
+				trace_wr_id = wc ? wc->wr_id : 0;
+				trace_status = wc ? wc->status : IBV_WC_GENERAL_ERR;
+				trace_wc_flags = wc ? wc->wc_flags : 0;
+				trace_vendor_err = wc ? wc->vendor_err : 0;
+			}
+			mlx5_wc_trace_log_recv_cqe_fields(
+				qpn, trace_wr_id, opcode, trace_status,
+				be32toh(cqe64->byte_cnt),
+				trace_wc_flags, trace_vendor_err);
+		}
+
+		return CQ_OK;
 }
 
 static inline int mlx5_parse_lazy_cqe(struct mlx5_cq *cq,

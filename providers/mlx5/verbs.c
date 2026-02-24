@@ -627,6 +627,8 @@ int mlx5_free_pd(struct ibv_pd *pd)
 	return _mlx5_free_pd(pd, false);
 }
 
+#include "mlx5_wrtrace.h"
+
 struct ibv_mr *mlx5_reg_mr(struct ibv_pd *pd, void *addr, size_t length,
 			   uint64_t hca_va, int acc)
 {
@@ -647,6 +649,7 @@ struct ibv_mr *mlx5_reg_mr(struct ibv_pd *pd, void *addr, size_t length,
 		return NULL;
 	}
 	mr->alloc_flags = acc;
+	mlx5_wrtrace_log_reg_mr(&mr->vmr.ibv_mr, acc);
 
 	return &mr->vmr.ibv_mr;
 }
@@ -668,6 +671,7 @@ struct ibv_mr *mlx5_reg_dmabuf_mr(struct ibv_pd *pd, uint64_t offset, size_t len
 		return NULL;
 	}
 	mr->alloc_flags = acc;
+	mlx5_wrtrace_log_reg_dmabuf_mr(&mr->vmr.ibv_mr, offset, iova, fd, acc);
 
 	return &mr->vmr.ibv_mr;
 }
@@ -757,6 +761,7 @@ int mlx5_dereg_mr(struct verbs_mr *vmr)
 	if (vmr->mr_type == IBV_MR_TYPE_NULL_MR)
 		goto free;
 
+	mlx5_wrtrace_log_dereg_mr(&vmr->ibv_mr);
 	ret = ibv_cmd_dereg_mr(vmr);
 	if (ret)
 		return ret;
